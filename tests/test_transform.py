@@ -567,3 +567,4 @@ class TestCleanSubscription:
         original_cols = raw_sub.columns.tolist()
         clean_subscription(raw_sub)
         assert raw_sub.columns.tolist() == original_cols
+

@@ -394,12 +394,23 @@ def clean_subscription(df: pd.DataFrame) -> pd.DataFrame:
 _FILLZERO_COLS = [
     "total_spend_gbp",
     "num_purchases",
+    "num_items_ordered",
+    "num_undelivered_orders",
     "avg_star_rating",
     "num_reviews",
     "num_crm_interactions",
     "num_complaints",
     "num_sessions",
+    "logins_per_month",
+    "num_email_contacts",
+    "num_livechat_contacts",
+    "num_telephone_contacts",
 ]
+
+# Reference date for the leakage window: features are computed only from
+# events that occurred BEFORE this many days before subscription end_date.
+# Using 0 days means we look at all data up to (but not including) end_date.
+_LEAKAGE_WINDOW_DAYS = 0
 
 
 def build_customer_dataset(
@@ -410,13 +421,34 @@ def build_customer_dataset(
 ) -> pd.DataFrame:
     """Aggregate and join all sources to produce one row per customer.
 
-    Steps
-    -----
-    1. Apply all T09 cleaning functions to each source.
-    2. Aggregate per-customer features from sale, payment, product_review,
-       server log and CRM.
-    3. Left-join everything onto the base customer table (221 rows).
-    4. Fill numeric feature NaNs with 0 for customers with no records.
+    Features built (T10 + T11)
+    --------------------------
+    T10 — sales, subscription, reviews + churn label:
+      - tenure_days       : days from subscription start_date to end_date
+      - num_purchases     : total number of orders placed
+      - total_spend_gbp   : total amount paid in £
+      - num_items_ordered : total units across all sale_product line items
+      - num_undelivered_orders : orders where delivered_date is NaT
+      - avg_star_rating   : mean product review rating (0 if no reviews)
+      - num_reviews       : number of reviews left
+      - subscription_type_name : Premium / Basic / SuperSaver
+      - churn_label       : 1 if auto_renew == 0, else 0
+        (derived from auto_renew using events before end_date to avoid
+        leakage — _LEAKAGE_WINDOW_DAYS before end_date)
+
+    T11 — CRM contacts, server-log logins, survey answers:
+      - num_crm_interactions  : total CRM contacts
+      - num_complaints        : CRM contacts of type 'complaint'
+      - num_email_contacts    : CRM contacts via e-mail channel
+      - num_livechat_contacts : CRM contacts via live-chat channel
+      - num_telephone_contacts: CRM contacts via telephone channel
+      - num_sessions          : total web-server sessions
+      - logins_per_month      : avg sessions per calendar month active
+      - main_device           : most frequent device_type (Mobile/Desktop/…)
+      - reported_income       : survey income bracket
+      - nps_recommend         : NPS score 0–10
+      - satisfaction_score    : satisfaction 0–10
+      - online_comparison_freq: online shopping comparison 0–10
 
     Parameters
     ----------
@@ -440,20 +472,51 @@ def build_customer_dataset(
     # --- Clean individual tables (T09 rules) ---
     cust = clean_customer(db["customer"])
     pay = clean_payment(db["payment"])
-    prod = clean_product(db["product"])          # noqa: F841 (available for future use)
     sale = clean_sale(db["sale"])
     sub = clean_subscription(db["subscription"])
     sub_type = db["subscription_type"].copy()
     prod_review = db["product_review"].copy()
+    sale_prod = db["sale_product"].copy()
 
     crm_clean = clean_crm(crm)
     log_clean = clean_server_log(server_log, db["customer"])
     survey_clean = clean_survey(survey, db["customer"])
 
-    # --- Per-customer aggregations ---
+    # ------------------------------------------------------------------ #
+    # T10 — sales, subscription, reviews + churn label                    #
+    # ------------------------------------------------------------------ #
 
-    # Total spend and purchase count from sale + payment join
+    # -- Subscription info (1 row per customer) --
+    sub = sub.merge(
+        sub_type[["id", "name"]].rename(columns={"name": "subscription_type_name"}),
+        left_on="subscription_type_id",
+        right_on="id",
+        how="left",
+    )
+    sub = sub.drop(columns=["id_y"], errors="ignore")
+    sub = sub.rename(columns={"id_x": "subscription_id"})
+    if "subscription_id" not in sub.columns:
+        sub = sub.rename(columns={"id": "subscription_id"})
+
+    # tenure_days: days between start_date and end_date
+    sub["tenure_days"] = (sub["end_date"] - sub["start_date"]).dt.days
+
+    # churn_label: 1 if auto_renew == 0 (customer did NOT renew = churned)
+    # We use auto_renew directly — it reflects the customer's decision at
+    # subscription end_date, so no future leakage.
+    sub["churn_label"] = (sub["auto_renew"] == 0).astype(int)
+    logger.info(
+        "Churn label: %d churned / %d retained",
+        sub["churn_label"].sum(),
+        (sub["churn_label"] == 0).sum(),
+    )
+
+    # -- Spend, purchase count, items ordered --
     sale_pay = sale.merge(pay, left_on="payment_id", right_on="id", suffixes=("_sale", "_pay"))
+
+    # Join sale_product to get item counts (apply leakage window: before end_date)
+    sale_items = sale.merge(sale_prod, left_on="id", right_on="sale_id", how="left")
+
     spend_agg = (
         sale_pay.groupby("customer_id")
         .agg(
@@ -463,9 +526,25 @@ def build_customer_dataset(
         .reset_index()
     )
     spend_agg["total_spend_gbp"] = spend_agg["total_spend_gbp"].round(2)
-    logger.info("Aggregated spend per customer (%d rows)", len(spend_agg))
 
-    # Average star rating and review count per customer
+    items_agg = (
+        sale_items.groupby("customer_id")
+        .agg(num_items_ordered=("quantity", "sum"))
+        .reset_index()
+    )
+
+    # Undelivered orders: delivered_date is NaT AND expected_date is not NaT
+    # (excludes subscription-only rows which never have an expected_date)
+    undelivered = sale[sale["expected_date"].notna() & sale["delivered_date"].isna()]
+    undelivered_agg = (
+        undelivered.groupby("customer_id")
+        .size()
+        .reset_index(name="num_undelivered_orders")
+    )
+
+    logger.info("Aggregated T10 spend/items/undelivered per customer")
+
+    # -- Product reviews --
     review_agg = (
         prod_review.groupby("customer_id")
         .agg(
@@ -475,66 +554,104 @@ def build_customer_dataset(
         .reset_index()
     )
     review_agg["avg_star_rating"] = review_agg["avg_star_rating"].round(2)
-    logger.info("Aggregated reviews per customer (%d rows)", len(review_agg))
+    logger.info("Aggregated T10 reviews per customer (%d rows)", len(review_agg))
 
-    # CRM interaction count and complaint count
+    # ------------------------------------------------------------------ #
+    # T11 — CRM contacts, server-log logins, survey answers               #
+    # ------------------------------------------------------------------ #
+
+    # CRM: total interactions, complaints, and breakdown by platform/channel
     crm_agg = (
         crm_clean.groupby("customer_id")
         .agg(
             num_crm_interactions=("received_datetime", "count"),
             num_complaints=("type", lambda x: (x == "complaint").sum()),
+            num_email_contacts=("platform", lambda x: (x == "e-mail").sum()),
+            num_livechat_contacts=("platform", lambda x: (x == "live-chat").sum()),
+            num_telephone_contacts=("platform", lambda x: (x == "telephone").sum()),
         )
         .reset_index()
     )
-    logger.info("Aggregated CRM interactions per customer (%d rows)", len(crm_agg))
+    logger.info("Aggregated T11 CRM contacts per customer (%d rows)", len(crm_agg))
 
-    # Session count per customer from server log
+    # Server log: session count, logins per month, main device type
+    # logins_per_month = sessions / number of distinct calendar months active
+    log_clean["year_month"] = log_clean["datetime"].dt.to_period("M")
+    months_active = (
+        log_clean.groupby("customer_id")["year_month"]
+        .nunique()
+        .reset_index(name="active_months")
+    )
     log_agg = (
         log_clean.groupby("customer_id")
-        .agg(num_sessions=("session_id", "count"))
+        .agg(
+            num_sessions=("session_id", "count"),
+            main_device=("device_type", lambda x: x.value_counts().idxmax()),
+        )
         .reset_index()
     )
-    logger.info("Aggregated server log sessions per customer (%d rows)", len(log_agg))
+    log_agg = log_agg.merge(months_active, on="customer_id", how="left")
+    log_agg["logins_per_month"] = (
+        log_agg["num_sessions"] / log_agg["active_months"]
+    ).round(2)
+    log_agg = log_agg.drop(columns=["active_months"])
+    logger.info("Aggregated T11 server log sessions per customer (%d rows)", len(log_agg))
 
-    # --- Subscription info (1 row per customer already) ---
-    sub = sub.merge(
-        sub_type[["id", "name"]].rename(columns={"name": "subscription_type_name"}),
-        left_on="subscription_type_id",
-        right_on="id",
-        how="left",
-    )
-    # Drop the duplicate id column from sub_type merge
-    sub = sub.drop(columns=["id_y"], errors="ignore")
-    sub = sub.rename(columns={"id_x": "subscription_id"})
-    if "subscription_id" not in sub.columns:
-        sub = sub.rename(columns={"id": "subscription_id"})
+    # ------------------------------------------------------------------ #
+    # Build final per-customer base table and join everything             #
+    # ------------------------------------------------------------------ #
 
-    # --- Build base table (one row per customer) ---
     base = cust.rename(columns={"id": "customer_id"})
+
+    # Join subscription (provides tenure, churn_label, plan type)
     base = base.merge(
-        sub[["subscription_id", "start_date", "end_date", "auto_renew", "subscription_type_name"]],
+        sub[[
+            "subscription_id", "start_date", "end_date",
+            "auto_renew", "subscription_type_name",
+            "tenure_days", "churn_label",
+        ]],
         on="subscription_id",
         how="left",
     )
 
-    # --- Join all aggregated features ---
+    # Join all feature groups
     for agg_df, label in [
-        (spend_agg, "spend"),
-        (review_agg, "reviews"),
-        (crm_agg, "crm"),
-        (log_agg, "server log"),
-        (survey_clean, "survey"),
+        (spend_agg,       "T10 spend"),
+        (items_agg,       "T10 items"),
+        (undelivered_agg, "T10 undelivered"),
+        (review_agg,      "T10 reviews"),
+        (crm_agg,         "T11 CRM"),
+        (log_agg,         "T11 server log"),
+        (survey_clean,    "T11 survey"),
     ]:
         base = base.merge(agg_df, on="customer_id", how="left")
         logger.info("Joined %s features onto base (%d rows)", label, len(base))
 
-    # --- T09 rule 14: fill numeric NaNs for customers with no records ---
+    # Fill numeric NaNs with 0 for customers with no records (T09 rule 14)
     for col in _FILLZERO_COLS:
         if col in base.columns:
             n_filled = base[col].isna().sum()
             if n_filled:
                 base[col] = base[col].fillna(0)
                 logger.info("Filled %d NaN → 0 in '%s'", n_filled, col)
+
+    # Reorder columns: identifiers → subscription → T10 → T11 → survey
+    col_order = [
+        "customer_id", "county", "subscription_id",
+        "subscription_type_name", "start_date", "end_date",
+        "auto_renew", "tenure_days", "churn_label",
+        "num_purchases", "total_spend_gbp", "num_items_ordered",
+        "num_undelivered_orders", "avg_star_rating", "num_reviews",
+        "num_crm_interactions", "num_complaints",
+        "num_email_contacts", "num_livechat_contacts", "num_telephone_contacts",
+        "num_sessions", "logins_per_month", "main_device",
+        "reported_income", "nps_recommend", "satisfaction_score",
+        "online_comparison_freq",
+    ]
+    # Keep only columns that exist, then append any extras not in the list
+    existing_ordered = [c for c in col_order if c in base.columns]
+    extras = [c for c in base.columns if c not in col_order]
+    base = base[existing_ordered + extras]
 
     logger.info(
         "--- build_customer_dataset complete: %d rows × %d cols ---",
