@@ -162,6 +162,4 @@ jupyter nbconvert --to html notebooks/ML_churn_model.ipynb --output-dir output/h
 - One small, finished change per commit, with a message that starts with a verb.
 - Never force-push or rewrite history; our Git history is assessed.
 
-## AI use
 
-We use an AI coding assistant to help write code and documentation; all team members review and understand the code.
