@@ -10,6 +10,8 @@ Typical usage
     df_check = load_parquet()
 """
 
+from pathlib import Path
+
 import pandas as pd
 
 from src.config import CLEANED_DIR, FINAL_DATASET_PATH
@@ -31,7 +33,8 @@ def save_parquet(
     path : Path or str
         Destination file path.  Defaults to ``output/cleaned/churn_dataset.parquet``.
     """
-    CLEANED_DIR.mkdir(parents=True, exist_ok=True)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(path, index=False, engine="pyarrow")
     logger.info("Saved %d rows × %d cols to %s", len(df), df.shape[1], path)
 
@@ -54,7 +57,8 @@ def load_parquet(path=FINAL_DATASET_PATH) -> pd.DataFrame:
     FileNotFoundError
         If the Parquet file does not exist yet.
     """
-    if not path.exists() if hasattr(path, "exists") else False:
+    path = Path(path)
+    if not path.exists():
         raise FileNotFoundError(f"Parquet file not found: {path}")
     df = pd.read_parquet(path, engine="pyarrow")
     logger.info("Loaded %d rows × %d cols from %s", len(df), df.shape[1], path)
