@@ -10,14 +10,14 @@ University of Hertfordshire · Data Engineering module · Team project
 
 ## Team
 
-| Member | Role | Skills |
+| Member | Student ID | Skills |
 | --- | --- | --- |
-| Fenil Patel | Team leader, ETL lead | Computer vision, machine learning, deep learning, cloud computing, model training and deployment, Git, leadership, data structures and algorithms |
-| Kavindu Pabasara Panditharatne | ML lead | Programming, generative AI, MLOps, databases |
-| Vyshnavi Sangepu | TBC | Presentation skills, mathematics, analytical skills, BDA, microcontrollers and embedded systems |
-| Mohammad Sauran Mansuri | TBC | Software development, problem-solving, robotics fundamentals, computer vision, analytics |
-| Athulya Raveendran | TBC | Mathematics, research, SQL |
-| Pravijal Reddy | TBC | Machine learning, SQL, databases |
+| Fenil Patel | 25116591 | Computer vision, machine learning, deep learning, cloud computing, model training and deployment, Git, leadership, data structures and algorithms |
+| Kavindu Pabasara Panditharatne | 25114221 | Programming, generative AI, MLOps, databases |
+| Vyshnavi Sangepu | 25056160 | Presentation skills, mathematics, analytical skills, BDA, microcontrollers and embedded systems |
+| Mohammad Sauran Mansuri | 26002222 | Software development, problem-solving, robotics fundamentals, computer vision, analytics |
+| Athulya Raveendran | 25053806 | Mathematics, research, SQL |
+| Pravijal Reddy | 25090200 | Machine learning, SQL, databases |
 
 ## Pipeline overview
 
