@@ -10,6 +10,7 @@ Tests each validation check independently:
 - check_value_ranges
 - check_key_matches
 - check_churn_label
+- check_prediction_point_features
 - run_all_checks
 """
 
@@ -24,6 +25,7 @@ from src.etl.validate import (
     check_no_duplicate_customer_ids,
     check_no_nulls_in_required_columns,
     check_no_pii_columns,
+    check_prediction_point_features,
     check_schema,
     check_value_ranges,
     run_all_checks,
@@ -62,6 +64,21 @@ def valid_dataset() -> pd.DataFrame:
         "nps_recommend": [9] * n_rows,
         "satisfaction_score": [8] * n_rows,
         "online_comparison_freq": [4] * n_rows,
+        # Prediction-point features: 7 days before end_date, counts below the totals above
+        "prediction_date": pd.date_range("2026-05-25", periods=n_rows, freq="D"),
+        "obs_days": [144.0] * n_rows,
+        "obs_num_orders": [4] * n_rows,
+        "obs_num_items": [8] * n_rows,
+        "obs_spend_gbp": [100.25] * n_rows,
+        "obs_num_reviews": [2] * n_rows,
+        "obs_avg_star_rating": [4.0] * n_rows,
+        "obs_num_crm_contacts": [1] * n_rows,
+        "obs_num_complaints": [0] * n_rows,
+        "obs_num_logins": [30] * n_rows,
+        "obs_num_login_days": [20] * n_rows,
+        "days_since_last_login": [1.5] * n_rows,
+        "days_since_last_order": [3.0] * n_rows,
+        "days_since_last_contact": [10.0] * n_rows,
     })
 
 
@@ -120,3 +137,23 @@ class TestValidationChecks:
         df.loc[0, "churn_label"] = 5
         with pytest.raises(ValueError, match="churn_label contains non-binary"):
             check_churn_label(df)
+
+    def test_prediction_date_after_end_date_raises(self, valid_dataset):
+        """The prediction date must never be later than the subscription end."""
+        df = valid_dataset.copy()
+        df.loc[0, "prediction_date"] = df.loc[0, "end_date"] + pd.Timedelta(days=1)
+        with pytest.raises(ValueError, match="prediction_date is after end_date"):
+            check_prediction_point_features(df)
+
+    def test_obs_count_above_total_raises(self, valid_dataset):
+        """A count before the prediction date cannot exceed the whole-period count."""
+        df = valid_dataset.copy()
+        df.loc[0, "obs_num_logins"] = df.loc[0, "num_sessions"] + 1
+        with pytest.raises(ValueError, match="'obs_num_logins' exceeds 'num_sessions'"):
+            check_prediction_point_features(df)
+
+    def test_missing_prediction_point_column_raises(self, valid_dataset):
+        """The schema check now requires the prediction-point columns."""
+        df = valid_dataset.drop(columns=["days_since_last_login"])
+        with pytest.raises(ValueError, match="Missing expected columns"):
+            check_schema(df)

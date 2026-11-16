@@ -82,6 +82,21 @@ _EXPECTED_SCHEMA_COLUMNS = {
     "nps_recommend",
     "satisfaction_score",
     "online_comparison_freq",
+    # Prediction-point features (leakage control)
+    "prediction_date",
+    "obs_days",
+    "obs_num_orders",
+    "obs_num_items",
+    "obs_spend_gbp",
+    "obs_num_reviews",
+    "obs_avg_star_rating",
+    "obs_num_crm_contacts",
+    "obs_num_complaints",
+    "obs_num_logins",
+    "obs_num_login_days",
+    "days_since_last_login",
+    "days_since_last_order",
+    "days_since_last_contact",
 }
 
 # Expected column dtypes (kind-level check: 'i'=int, 'f'=float, 'O'=object,
@@ -109,6 +124,20 @@ _EXPECTED_DTYPE_KINDS: dict[str, tuple[str, ...]] = {
     "nps_recommend":           ("i", "u"),
     "satisfaction_score":      ("i", "u"),
     "online_comparison_freq":  ("i", "u"),
+    "prediction_date":         ("M",),
+    "obs_days":                ("f", "i"),
+    "obs_num_orders":          ("i", "u"),
+    "obs_num_items":           ("i", "u"),
+    "obs_spend_gbp":           ("f",),
+    "obs_num_reviews":         ("i", "u"),
+    "obs_avg_star_rating":     ("f",),
+    "obs_num_crm_contacts":    ("i", "u"),
+    "obs_num_complaints":      ("i", "u"),
+    "obs_num_logins":          ("i", "u"),
+    "obs_num_login_days":      ("i", "u"),
+    "days_since_last_login":   ("f", "i"),
+    "days_since_last_order":   ("f", "i"),
+    "days_since_last_contact": ("f", "i"),
 }
 
 # Numeric columns with valid value ranges [min, max].
@@ -121,7 +150,23 @@ _VALUE_RANGES: dict[str, tuple[float, float]] = {
     "online_comparison_freq":  (0, 10),
     "total_spend_gbp":         (0.0, 1e6),
     "tenure_days":             (0.0, 3660.0),
+    "obs_days":                (0.0, 3660.0),
+    "obs_spend_gbp":           (0.0, 1e6),
+    "obs_avg_star_rating":     (0.0, 5.0),
+    "days_since_last_login":   (0.0, 3660.0),
+    "days_since_last_order":   (0.0, 3660.0),
+    "days_since_last_contact": (0.0, 3660.0),
 }
+
+# A count taken before the prediction date can never exceed the same count
+# taken over the whole period: (prediction-point column, whole-period column).
+_OBS_VS_TOTAL_COLUMNS = [
+    ("obs_num_orders", "num_purchases"),
+    ("obs_num_reviews", "num_reviews"),
+    ("obs_num_crm_contacts", "num_crm_interactions"),
+    ("obs_num_complaints", "num_complaints"),
+    ("obs_num_logins", "num_sessions"),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +338,32 @@ def check_churn_label(df: pd.DataFrame) -> None:
     )
 
 
+def check_prediction_point_features(df: pd.DataFrame) -> None:
+    """Assert the prediction-point features are consistent with the rest of the row.
+
+    Two rules protect the leakage control:
+    - ``prediction_date`` is never after the subscription ``end_date``;
+    - a count of events before the prediction date never exceeds the count
+      of the same events over the whole period.
+
+    Raises
+    ------
+    ValueError
+        If either rule is broken for any customer.
+    """
+    n_late = (df["prediction_date"] > df["end_date"]).sum()
+    if n_late:
+        raise ValueError(f"prediction_date is after end_date for {n_late} customer(s)")
+    for obs_col, total_col in _OBS_VS_TOTAL_COLUMNS:
+        n_bad = (df[obs_col] > df[total_col]).sum()
+        if n_bad:
+            raise ValueError(
+                f"'{obs_col}' exceeds '{total_col}' for {n_bad} customer(s): "
+                "a count before the prediction date cannot be larger than the whole-period count"
+            )
+    logger.info("PASS check_prediction_point_features")
+
+
 # ---------------------------------------------------------------------------
 # Master runner
 # ---------------------------------------------------------------------------
@@ -321,4 +392,5 @@ def run_all_checks(df: pd.DataFrame) -> None:
     check_value_ranges(df)
     check_key_matches(df)
     check_churn_label(df)
-    logger.info("--- All %d quality checks passed ---", 9)
+    check_prediction_point_features(df)
+    logger.info("--- All %d quality checks passed ---", 10)

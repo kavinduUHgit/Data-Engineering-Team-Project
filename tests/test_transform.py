@@ -30,14 +30,18 @@ T09 rules tested
 22. clean_subscription — date strings cast to datetime64
 23. _parse_device_type — Mobile, Tablet, Bot, Desktop, Other categories
 24. _strip_platform_list — strips ['x'] notation; leaves plain strings alone
+25. build_prediction_point_features — only events before the prediction date
+    are counted (leakage control, rule 15)
 """
 
 import pandas as pd
 import pytest
 
 from src.etl.transform import (
+    PREDICTION_POINT_COLUMNS,
     _parse_device_type,
     _strip_platform_list,
+    build_prediction_point_features,
     clean_crm,
     clean_customer,
     clean_payment,
@@ -568,3 +572,112 @@ class TestCleanSubscription:
         clean_subscription(raw_sub)
         assert raw_sub.columns.tolist() == original_cols
 
+
+# ---------------------------------------------------------------------------
+# build_prediction_point_features (T09 rule 15 - leakage control)
+# ---------------------------------------------------------------------------
+
+class TestPredictionPointFeatures:
+    """Only events before each customer's prediction date may be counted.
+
+    Tiny hand-made data, lead time 7 days, snapshot 2026-03-10 (latest event):
+    - customer 1 ended on 2026-01-31  -> prediction date 2026-01-24
+    - customer 2 is still running     -> prediction date 2026-03-03 (snapshot - 7)
+    - customer 3 joined 2026-03-08    -> after the prediction date, no history
+    """
+
+    @pytest.fixture()
+    def frames(self) -> dict:
+        ts = pd.Timestamp
+        customers = pd.DataFrame({
+            "customer_id": [1, 2, 3],
+            "start_date": [ts("2026-01-01"), ts("2026-01-01"), ts("2026-03-08")],
+            "end_date": [ts("2026-01-31"), ts("2026-03-31"), ts("2026-04-07")],
+        })
+        sale = pd.DataFrame({
+            "id": [1, 2, 3, 4, 5],
+            "customer_id": [1, 1, 1, 1, 2],
+            # sale 1 is a renewal payment (no expected_date); sale 4 is after the prediction date
+            "order_date": [ts("2026-01-01"), ts("2026-01-10"), ts("2026-01-20"), ts("2026-01-28"), ts("2026-03-10")],
+            "expected_date": [pd.NaT, ts("2026-01-12"), ts("2026-01-22"), ts("2026-01-30"), ts("2026-03-12")],
+            "delivered_date": [pd.NaT] * 5,
+            "payment_id": [1, 2, 3, 4, 5],
+        })
+        pay = pd.DataFrame({"id": [1, 2, 3, 4, 5], "amount_gbp": [2.99, 10.0, 20.0, 40.0, 5.0]})
+        sale_prod = pd.DataFrame({"sale_id": [2, 3, 3, 4], "quantity": [1, 2, 3, 9]})
+        prod_review = pd.DataFrame({"id": [1, 2, 3], "customer_id": [1, 1, 1], "sale_id": [2, 3, 4], "star_rating": [2, 4, 5]})
+        crm = pd.DataFrame({
+            "customer_id": [1, 1],
+            "received_datetime": [ts("2026-01-05"), ts("2026-01-26")],
+            "type": ["complaint", "complaint"],
+        })
+        server_log = pd.DataFrame({
+            "customer_id": [1, 1, 1, 1, 2],
+            "datetime": [ts("2026-01-02 09:00"), ts("2026-01-02 18:00"), ts("2026-01-14 12:00"),
+                         ts("2026-01-30 12:00"), ts("2026-03-02 00:00")],
+        })
+        return dict(customers=customers, sale=sale, pay=pay, sale_prod=sale_prod,
+                    prod_review=prod_review, crm=crm, server_log=server_log)
+
+    @pytest.fixture()
+    def result(self, frames) -> pd.DataFrame:
+        return build_prediction_point_features(**frames, lead_days=7).set_index("customer_id")
+
+    def test_prediction_date_is_end_date_minus_lead_for_ended_subscription(self, result):
+        assert result.loc[1, "prediction_date"] == pd.Timestamp("2026-01-24")
+
+    def test_prediction_date_uses_snapshot_for_running_subscription(self, result):
+        """Customer 2 ends after the snapshot (2026-03-10), so the snapshot is the reference."""
+        assert result.loc[2, "prediction_date"] == pd.Timestamp("2026-03-03")
+
+    def test_obs_days_is_time_from_start_to_prediction_date(self, result):
+        assert result.loc[1, "obs_days"] == pytest.approx(23.0)
+
+    def test_events_after_prediction_date_are_not_counted(self, result):
+        """Sale 4, the second complaint and the 30 January login are after 24 January."""
+        assert result.loc[1, "obs_num_orders"] == 2
+        assert result.loc[1, "obs_num_complaints"] == 1
+        assert result.loc[1, "obs_num_logins"] == 3
+
+    def test_renewal_payment_is_not_an_order(self, result):
+        """Sale 1 has no expected_date, so it is excluded from orders and spend."""
+        assert result.loc[1, "obs_spend_gbp"] == pytest.approx(30.0)
+        assert result.loc[1, "obs_num_items"] == 6
+
+    def test_reviews_follow_their_order_date(self, result):
+        """The 5-star review belongs to sale 4 (after the prediction date)."""
+        assert result.loc[1, "obs_num_reviews"] == 2
+        assert result.loc[1, "obs_avg_star_rating"] == pytest.approx(3.0)
+
+    def test_login_days_counts_distinct_days(self, result):
+        """Two sessions on 2 January count as one login day."""
+        assert result.loc[1, "obs_num_login_days"] == 2
+
+    def test_days_since_last_login(self, result):
+        """Last login before 24 January was 14 January at 12:00 -> 9.5 days."""
+        assert result.loc[1, "days_since_last_login"] == pytest.approx(9.5)
+
+    def test_never_active_gets_days_since_joining(self, result):
+        """Customer 2 never ordered before the prediction date -> obs_days."""
+        assert result.loc[2, "obs_num_orders"] == 0
+        assert result.loc[2, "days_since_last_order"] == result.loc[2, "obs_days"]
+
+    def test_customer_who_joined_after_prediction_date_has_no_history(self, result):
+        assert result.loc[3, "obs_days"] == 0
+        assert result.loc[3, "obs_num_logins"] == 0
+        assert pd.isna(result.loc[3, "obs_avg_star_rating"])
+
+    def test_zero_lead_time_counts_everything_before_the_end(self, frames):
+        result = build_prediction_point_features(**frames, lead_days=0).set_index("customer_id")
+        assert result.loc[1, "obs_num_orders"] == 3
+        assert result.loc[1, "obs_num_logins"] == 4
+
+    def test_prediction_date_is_always_at_midnight(self, frames):
+        """An end time of 15:30 still gives a prediction date at 00:00, 7 days earlier."""
+        frames["customers"].loc[0, "end_date"] = pd.Timestamp("2026-01-31 15:30")
+        result = build_prediction_point_features(**frames, lead_days=7).set_index("customer_id")
+        assert result.loc[1, "prediction_date"] == pd.Timestamp("2026-01-24 00:00")
+
+    def test_one_row_per_customer_with_expected_columns(self, result, frames):
+        assert len(result) == len(frames["customers"])
+        assert list(result.columns) == PREDICTION_POINT_COLUMNS

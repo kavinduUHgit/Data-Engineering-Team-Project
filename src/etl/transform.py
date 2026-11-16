@@ -35,6 +35,9 @@ T09 cleaning rules implemented
 13. Subscription table — cast ``start_date``, ``end_date`` to datetime64.
 14. Missing-value strategy — numeric feature columns filled with 0 for
     customers who have no CRM / review / session records (left-join NaNs).
+15. Leakage control — prediction-point features (``prediction_date``,
+    ``obs_*``, ``days_since_last_*``) use only events from before each
+    customer's prediction date, ``PREDICTION_LEAD_DAYS`` before the outcome.
 """
 
 import re
@@ -407,10 +410,231 @@ _FILLZERO_COLS = [
     "num_telephone_contacts",
 ]
 
-# Reference date for the leakage window: features are computed only from
-# events that occurred BEFORE this many days before subscription end_date.
-# Using 0 days means we look at all data up to (but not including) end_date.
-_LEAKAGE_WINDOW_DAYS = 0
+# Leakage control: how many days BEFORE the outcome a prediction must be made.
+# The prediction-point columns (prediction_date, obs_*, days_since_last_*) use
+# only events from before the prediction date, which is midnight at the start
+# of the day  min(end_date, snapshot) - this many days.
+# 3 days leaves time to send a retention offer before the subscription ends;
+# a longer lead time gives more notice but a less accurate model (the ML
+# notebook measures this trade-off).
+# The original whole-period columns (num_purchases, num_sessions, ...) are not
+# affected by this setting: they still count every event.
+PREDICTION_LEAD_DAYS = 3
+
+_SECONDS_PER_DAY = 86400.0
+
+# Columns added by build_prediction_point_features(), in output order.
+PREDICTION_POINT_COLUMNS = [
+    "prediction_date",
+    "obs_days",
+    "obs_num_orders",
+    "obs_num_items",
+    "obs_spend_gbp",
+    "obs_num_reviews",
+    "obs_avg_star_rating",
+    "obs_num_crm_contacts",
+    "obs_num_complaints",
+    "obs_num_logins",
+    "obs_num_login_days",
+    "days_since_last_login",
+    "days_since_last_order",
+    "days_since_last_contact",
+]
+
+
+def find_snapshot_date(
+    sale: pd.DataFrame,
+    crm: pd.DataFrame,
+    server_log: pd.DataFrame,
+) -> pd.Timestamp:
+    """Return the snapshot date: the latest event recorded in any source.
+
+    Nothing is known about customers after this moment, so it is the latest
+    possible reference date for customers whose subscription is still running.
+
+    Parameters
+    ----------
+    sale : pd.DataFrame
+        Cleaned sale table (``order_date`` as datetime64).
+    crm : pd.DataFrame
+        Cleaned CRM table (``received_datetime`` as datetime64).
+    server_log : pd.DataFrame
+        Cleaned server log (``datetime`` as datetime64).
+
+    Returns
+    -------
+    pd.Timestamp
+        The most recent order, CRM contact or login in the data.
+    """
+    return max(
+        sale["order_date"].max(),
+        crm["received_datetime"].max(),
+        server_log["datetime"].max(),
+    )
+
+
+def _events_before_prediction(
+    events: pd.DataFrame,
+    time_col: str,
+    points: pd.DataFrame,
+) -> pd.DataFrame:
+    """Keep only the events that happened before each customer's prediction date.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Event table with ``customer_id`` and a datetime column.
+    time_col : str
+        Name of the datetime column in ``events``.
+    points : pd.DataFrame
+        One row per customer with ``customer_id`` and ``prediction_date``.
+
+    Returns
+    -------
+    pd.DataFrame
+        The rows of ``events`` dated strictly before the prediction date.
+    """
+    merged = events.merge(points[["customer_id", "prediction_date"]], on="customer_id")
+    return merged[merged[time_col] < merged["prediction_date"]]
+
+
+def build_prediction_point_features(
+    customers: pd.DataFrame,
+    sale: pd.DataFrame,
+    pay: pd.DataFrame,
+    sale_prod: pd.DataFrame,
+    prod_review: pd.DataFrame,
+    crm: pd.DataFrame,
+    server_log: pd.DataFrame,
+    lead_days: int = PREDICTION_LEAD_DAYS,
+) -> pd.DataFrame:
+    """Build features that use only events before each customer's prediction date.
+
+    Why this exists (leakage control)
+    ---------------------------------
+    A churn model is only useful if it predicts *before* the customer leaves.
+    Each customer gets a prediction date::
+
+        reference date  = end_date, or the snapshot date if the subscription is still running
+        prediction_date = midnight at the start of the day (reference date - lead_days)
+
+    Every column built here counts only events before ``prediction_date``, so
+    a model trained on them predicts at least ``lead_days`` ahead.
+
+    The cut is always at midnight so every customer is treated the same way.
+    Customers mostly log in during the evening: cutting one customer at 17:00
+    and another at 23:00 would make the first look a day quieter for no real
+    reason.
+
+    Columns returned
+    ----------------
+    - prediction_date          : the cut-off described above
+    - obs_days                 : days from start_date to prediction_date (0 if the
+                                 customer joined after it)
+    - obs_num_orders           : product orders (subscription renewal payments are
+                                 excluded: they follow the billing cycle, not behaviour)
+    - obs_num_items            : units in those orders
+    - obs_spend_gbp            : amount paid for those orders, in £
+    - obs_num_reviews          : reviews of those orders
+    - obs_avg_star_rating      : mean star rating of those reviews (NaN if none)
+    - obs_num_crm_contacts     : CRM contacts
+    - obs_num_complaints       : CRM contacts of type 'complaint'
+    - obs_num_logins           : website sessions
+    - obs_num_login_days       : distinct calendar days with at least one session
+    - days_since_last_login    : days between the last session and prediction_date
+    - days_since_last_order    : same, for the last product order
+    - days_since_last_contact  : same, for the last CRM contact
+
+    A customer who never logged in / ordered / made contact before the
+    prediction date gets ``obs_days`` (days since joining) for that
+    ``days_since_last_*`` column, so the columns contain no missing values.
+
+    Parameters
+    ----------
+    customers : pd.DataFrame
+        One row per customer with ``customer_id``, ``start_date``, ``end_date``.
+    sale : pd.DataFrame
+        Cleaned sale table.
+    pay : pd.DataFrame
+        Cleaned payment table (``amount_gbp``).
+    sale_prod : pd.DataFrame
+        sale_product table (``sale_id``, ``quantity``).
+    prod_review : pd.DataFrame
+        product_review table (``sale_id``, ``star_rating``, ``customer_id``).
+    crm : pd.DataFrame
+        Cleaned CRM table.
+    server_log : pd.DataFrame
+        Cleaned server log (with ``customer_id``).
+    lead_days : int
+        Minimum number of days between the prediction date and the reference date.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per customer: ``customer_id`` plus PREDICTION_POINT_COLUMNS.
+    """
+    snapshot = find_snapshot_date(sale, crm, server_log)
+
+    points = customers[["customer_id", "start_date", "end_date"]].copy()
+    # A subscription that has not ended yet is only observed up to the snapshot.
+    reference_date = points["end_date"].clip(upper=snapshot)
+    # normalize() moves the time to 00:00, so the cut is at midnight for everyone.
+    points["prediction_date"] = (reference_date - pd.Timedelta(days=lead_days)).dt.normalize()
+    obs_days = (points["prediction_date"] - points["start_date"]).dt.total_seconds() / _SECONDS_PER_DAY
+    points["obs_days"] = obs_days.clip(lower=0).round(2)
+
+    # Product orders only: a renewal payment has no expected_date.
+    orders = sale[sale["expected_date"].notna()].merge(
+        pay[["id", "amount_gbp"]], left_on="payment_id", right_on="id", suffixes=("", "_pay")
+    )
+    items_per_sale = sale_prod.groupby("sale_id")["quantity"].sum().rename("n_items")
+    orders = orders.merge(items_per_sale, left_on="id", right_index=True, how="left")
+    # A review has no date of its own, so it is dated by the order it belongs to.
+    reviews = prod_review.merge(
+        orders[["id", "order_date"]], left_on="sale_id", right_on="id", suffixes=("", "_sale")
+    )
+
+    orders = _events_before_prediction(orders, "order_date", points)
+    reviews = _events_before_prediction(reviews, "order_date", points)
+    contacts = _events_before_prediction(crm, "received_datetime", points)
+    logins = _events_before_prediction(server_log, "datetime", points)
+    logins = logins.assign(login_day=logins["datetime"].dt.normalize())
+
+    counts = pd.DataFrame({
+        "obs_num_orders": orders.groupby("customer_id").size(),
+        "obs_num_items": orders.groupby("customer_id")["n_items"].sum(),
+        "obs_spend_gbp": orders.groupby("customer_id")["amount_gbp"].sum().round(2),
+        "obs_num_reviews": reviews.groupby("customer_id").size(),
+        "obs_num_crm_contacts": contacts.groupby("customer_id").size(),
+        "obs_num_complaints": (contacts["type"] == "complaint").groupby(contacts["customer_id"]).sum(),
+        "obs_num_logins": logins.groupby("customer_id").size(),
+        "obs_num_login_days": logins.groupby("customer_id")["login_day"].nunique(),
+    })
+    features = points.set_index("customer_id").join(counts)
+    # No events before the prediction date means a count of 0, not "unknown".
+    for col in counts.columns:
+        features[col] = features[col].fillna(0)
+        if col != "obs_spend_gbp":
+            features[col] = features[col].astype("int64")
+
+    # Unlike a count, an average of nothing is genuinely unknown, so it stays NaN.
+    features["obs_avg_star_rating"] = reviews.groupby("customer_id")["star_rating"].mean().round(2)
+
+    last_events = {
+        "days_since_last_login": logins.groupby("customer_id")["datetime"].max(),
+        "days_since_last_order": orders.groupby("customer_id")["order_date"].max(),
+        "days_since_last_contact": contacts.groupby("customer_id")["received_datetime"].max(),
+    }
+    for col, last_event in last_events.items():
+        gap = (features["prediction_date"] - last_event.reindex(features.index)).dt.total_seconds()
+        # Never active before the prediction date -> days since the customer joined.
+        features[col] = (gap / _SECONDS_PER_DAY).fillna(features["obs_days"]).round(2)
+
+    logger.info(
+        "Prediction-point features: lead time %d days, snapshot %s, %d customers",
+        lead_days, snapshot, len(features),
+    )
+    return features.reset_index()[["customer_id"] + PREDICTION_POINT_COLUMNS]
 
 
 def build_customer_dataset(
@@ -418,6 +642,7 @@ def build_customer_dataset(
     crm: pd.DataFrame,
     server_log: pd.DataFrame,
     survey: pd.DataFrame,
+    lead_days: int = PREDICTION_LEAD_DAYS,
 ) -> pd.DataFrame:
     """Aggregate and join all sources to produce one row per customer.
 
@@ -433,8 +658,6 @@ def build_customer_dataset(
       - num_reviews       : number of reviews left
       - subscription_type_name : Premium / Basic / SuperSaver
       - churn_label       : 1 if auto_renew == 0, else 0
-        (derived from auto_renew using events before end_date to avoid
-        leakage — _LEAKAGE_WINDOW_DAYS before end_date)
 
     T11 — CRM contacts, server-log logins, survey answers:
       - num_crm_interactions  : total CRM contacts
@@ -450,6 +673,11 @@ def build_customer_dataset(
       - satisfaction_score    : satisfaction 0–10
       - online_comparison_freq: online shopping comparison 0–10
 
+    The T10/T11 features above count every event in the data. For leakage
+    control, the dataset also carries prediction-point features (see
+    ``build_prediction_point_features``) that use only events from before
+    each customer's ``prediction_date``.
+
     Parameters
     ----------
     db : dict[str, pd.DataFrame]
@@ -460,6 +688,9 @@ def build_customer_dataset(
         Output of ``extract.extract_server_log()``.
     survey : pd.DataFrame
         Output of ``extract.extract_survey()``.
+    lead_days : int
+        Days between each customer's prediction date and their reference
+        date (end_date, or the snapshot if the subscription is still running).
 
     Returns
     -------
@@ -635,7 +866,21 @@ def build_customer_dataset(
                 base[col] = base[col].fillna(0)
                 logger.info("Filled %d NaN → 0 in '%s'", n_filled, col)
 
-    # Reorder columns: identifiers → subscription → T10 → T11 → survey
+    # Prediction-point features: only events before each customer's prediction date
+    point_features = build_prediction_point_features(
+        customers=base[["customer_id", "start_date", "end_date"]],
+        sale=sale,
+        pay=pay,
+        sale_prod=sale_prod,
+        prod_review=prod_review,
+        crm=crm_clean,
+        server_log=log_clean,
+        lead_days=lead_days,
+    )
+    base = base.merge(point_features, on="customer_id", how="left")
+    logger.info("Joined prediction-point features onto base (%d rows)", len(base))
+
+    # Reorder columns: identifiers → subscription → T10 → T11 → survey → prediction point
     col_order = [
         "customer_id", "county", "subscription_id",
         "subscription_type_name", "start_date", "end_date",
@@ -647,7 +892,7 @@ def build_customer_dataset(
         "num_sessions", "logins_per_month", "main_device",
         "reported_income", "nps_recommend", "satisfaction_score",
         "online_comparison_freq",
-    ]
+    ] + PREDICTION_POINT_COLUMNS
     # Keep only columns that exist, then append any extras not in the list
     existing_ordered = [c for c in col_order if c in base.columns]
     extras = [c for c in base.columns if c not in col_order]
