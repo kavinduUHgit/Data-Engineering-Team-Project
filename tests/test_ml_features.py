@@ -4,7 +4,7 @@ Each test builds a tiny hand-made Spark DataFrame, so the expected answer can
 be worked out by hand. Run with:  pytest -q tests/test_ml_features.py
 """
 
-from datetime import date
+import math
 
 import pytest
 
@@ -14,8 +14,6 @@ pytest.importorskip("pyspark")
 from pyspark.sql import SparkSession  # noqa: E402
 
 from src.ml import features  # noqa: E402
-
-SNAPSHOT = "2026-11-10"
 
 
 @pytest.fixture(scope="session")
@@ -34,46 +32,67 @@ def spark() -> SparkSession:
 
 
 # ---------------------------------------------------------------------------
-# active_days
+# observed customers and billing cycles
 # ---------------------------------------------------------------------------
 
-def test_active_days_capped_at_snapshot_and_at_least_one(spark: SparkSession) -> None:
-    """End dates after the snapshot are capped; same-day subscriptions give 1."""
-    df = spark.createDataFrame(
-        [
-            (1, date(2026, 11, 1), date(2026, 12, 1)),   # future end -> capped: 9
-            (2, date(2026, 1, 1), date(2026, 1, 31)),    # past end -> 30
-            (3, date(2026, 11, 10), date(2026, 12, 10)), # starts on snapshot -> 0 -> 1
-        ],
-        ["customer_id", "start_date", "end_date"],
-    )
-    result = {r.customer_id: r.active_days for r in features.add_active_days(df, SNAPSHOT).collect()}
-    assert result == {1: 9, 2: 30, 3: 1}
+def test_filter_observed_customers_drops_customers_with_no_history(spark: SparkSession) -> None:
+    """A customer who joined after the prediction date (obs_days 0) is removed."""
+    df = spark.createDataFrame([(1, 0.0), (2, 0.5), (3, 23.0)], ["customer_id", "obs_days"])
+    kept = [r.customer_id for r in features.filter_observed_customers(df).collect()]
+    assert kept == [3]
+
+
+def test_cycles_completed_counts_whole_cycles(spark: SparkSession) -> None:
+    """23 days -> 0 cycles, 30 -> 1, 59.9 -> 1, 306.73 -> 10."""
+    df = spark.createDataFrame([(1, 23.0), (2, 30.0), (3, 59.9), (4, 306.73)], ["customer_id", "obs_days"])
+    result = {r.customer_id: r.cycles_completed for r in features.add_cycles_completed(df).collect()}
+    assert result == {1: 0, 2: 1, 3: 1, 4: 10}
+
+
+def test_cycles_completed_hides_the_multiple_of_30_giveaway(spark: SparkSession) -> None:
+    """A churner at exactly 60 days and a stayer at 71.4 days both show 2 cycles."""
+    df = spark.createDataFrame([("churner", 60.0), ("stayer", 71.4)], ["who", "obs_days"])
+    cycles = {r.cycles_completed for r in features.add_cycles_completed(df).collect()}
+    assert cycles == {2}
 
 
 # ---------------------------------------------------------------------------
 # rate features
 # ---------------------------------------------------------------------------
 
-def test_rate_features_divide_by_active_months(spark: SparkSession) -> None:
-    """60.88 active days is exactly 2 months, so 10 purchases -> 5 per month."""
-    df = spark.createDataFrame([(10.0, 60.88)], ["num_purchases", "active_days"])
-    row = features.add_rate_features(df, cols=["num_purchases"]).first()
-    assert row.num_purchases_per_month == pytest.approx(5.0)
+def test_rate_features_divide_by_observed_months(spark: SparkSession) -> None:
+    """60.88 observed days is exactly 2 months, so 10 orders -> 5 per month."""
+    df = spark.createDataFrame([(10, 60.88)], ["obs_num_orders", "obs_days"])
+    row = features.add_rate_features(df, rate_cols={"obs_num_orders": "orders_per_month"}).first()
+    assert row.orders_per_month == pytest.approx(5.0)
 
 
-def test_rate_features_handle_zero_active_days(spark: SparkSession) -> None:
-    """0 active days is treated as 1 day, so the rate is finite, not a division by zero."""
-    df = spark.createDataFrame([(2.0, 0)], ["num_purchases", "active_days"])
-    row = features.add_rate_features(df, cols=["num_purchases"]).first()
-    assert row.num_purchases_per_month == pytest.approx(2.0 * features.DAYS_PER_MONTH)
+def test_rate_features_handle_zero_observed_days(spark: SparkSession) -> None:
+    """0 observed days is treated as 1 day, so the rate is finite, not a division by zero."""
+    df = spark.createDataFrame([(2, 0.0)], ["obs_num_orders", "obs_days"])
+    row = features.add_rate_features(df, rate_cols={"obs_num_orders": "orders_per_month"}).first()
+    assert row.orders_per_month == pytest.approx(2.0 * features.DAYS_PER_MONTH)
 
 
-def test_complaint_ratio_is_zero_without_interactions(spark: SparkSession) -> None:
+def test_complaint_ratio_is_zero_without_contacts(spark: SparkSession) -> None:
     """No CRM contacts gives a ratio of 0; 1 complaint in 4 contacts gives 0.25."""
-    df = spark.createDataFrame([(0.0, 0.0), (1.0, 4.0)], ["num_complaints", "num_crm_interactions"])
+    df = spark.createDataFrame([(0, 0), (1, 4)], ["obs_num_complaints", "obs_num_crm_contacts"])
     ratios = [r.complaint_ratio for r in features.add_complaint_ratio(df).collect()]
     assert ratios == [0.0, 0.25]
+
+
+# ---------------------------------------------------------------------------
+# recency features
+# ---------------------------------------------------------------------------
+
+def test_recency_features_use_log_of_one_plus_days(spark: SparkSession) -> None:
+    """0 days -> 0; 9 days -> log(10)."""
+    df = spark.createDataFrame([(0.0,), (9.0,)], ["days_since_last_login"])
+    result = features.add_recency_features(
+        df, recency_cols={"days_since_last_login": "log_days_since_last_login"}
+    ).collect()
+    assert result[0].log_days_since_last_login == pytest.approx(0.0)
+    assert result[1].log_days_since_last_login == pytest.approx(math.log(10))
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +127,12 @@ def test_leakage_columns_not_in_feature_lists() -> None:
     feature_cols = set(features.NUMERIC_COLS + features.CATEGORICAL_COLS)
     assert feature_cols.isdisjoint(features.LEAKAGE_COLS)
     assert "churn_label" not in feature_cols
+
+
+def test_whole_period_columns_and_raw_days_are_treated_as_leakage() -> None:
+    """Whole-period totals and the raw day count must be on the leakage list."""
+    for col in ["num_sessions", "logins_per_month", "num_purchases", "obs_days", "tenure_days", "auto_renew"]:
+        assert col in features.LEAKAGE_COLS
 
 
 def test_select_model_columns_rejects_leakage(spark: SparkSession) -> None:
