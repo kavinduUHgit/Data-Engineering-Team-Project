@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.ImputerModel","timestamp":1794868653676,"sparkVersion":"4.3.0","uid":"Imputer_29bbc30df636","paramMap":{"inputCols":["obs_avg_star_rating"],"outputCols":["obs_avg_star_rating_filled"],"strategy":"median"},"defaultParamMap":{"missingValue":"NaN","outputCol":"Imputer_29bbc30df636__output","relativeError":0.001,"strategy":"mean"}}
