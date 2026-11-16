@@ -5,8 +5,8 @@ University of Hertfordshire · Data Engineering module · Team project
 ## Summary
 
 - **Business problem:** PerfectPetClub, a pet-supplies subscription company, loses revenue when customers switch off auto-renew (churn).
-- **ETL pipeline:** extracts a SQLite database and three CSV files, cleans and joins them, runs data quality checks, and writes one Parquet dataset with **one row per customer** (221 customers, 27 columns).
-- **Machine learning:** three PySpark models (Logistic Regression, Random Forest, Gradient-Boosted Trees) predict each customer's churn probability, so the business can target retention offers.
+- **ETL pipeline:** extracts a SQLite database and three CSV files, cleans and joins them, runs data quality checks, and writes one Parquet dataset with **one row per customer** (221 customers, 41 columns).
+- **Machine learning:** four PySpark models (Naive Bayes, Random Forest, Logistic Regression, Linear SVM) predict churn **3 days before the outcome**, so the business can target retention offers in time.
 
 ## Team
 
@@ -23,16 +23,16 @@ University of Hertfordshire · Data Engineering module · Team project
 
 ```text
 data/raw/  ──►  ETL notebook  ──►  output/cleaned/churn_dataset.parquet  ──►  ML notebook  ──►  model + predictions
-(DB + CSVs)     extract → transform → validate → load                         PySpark: LR, RF, GBT
+(DB + CSVs)     extract → transform → validate → load                         PySpark: NB, RF, LR, SVM
 ```
 
 | Step | Code | What it does |
 | --- | --- | --- |
 | Extract | `src/etl/extract.py` | Reads 9 database tables and 3 CSV files into pandas |
-| Transform | `src/etl/transform.py` | Fixes typos and types, converts pence to pounds, removes personal data, builds features, joins everything per customer |
-| Validate | `src/etl/validate.py` | 9 quality checks; the pipeline stops if any fails |
+| Transform | `src/etl/transform.py` | Fixes typos and types, converts pence to pounds, removes personal data, builds features, joins everything per customer. Also builds prediction-point features that only use events from before each customer's prediction date |
+| Validate | `src/etl/validate.py` | 10 quality checks; the pipeline stops if any fails |
 | Load | `src/etl/load.py` | Writes and reads back the Parquet file |
-| ML features | `src/ml/features.py` | Leakage-free features for the models (active days, per-month rates, income midpoint) |
+| ML features | `src/ml/features.py` | Leakage-free features for the models (billing cycles completed, per-month rates, days since last activity, income midpoint) |
 
 ## Data sources
 
@@ -50,15 +50,21 @@ All raw files are in `data/raw/` and are never edited by hand.
 
 ## Results (ML notebook)
 
-| Model | CV AUC | Test AUC-ROC | Recall (churn) | Precision (churn) | F1 |
-| --- | --- | --- | --- | --- | --- |
-| Logistic Regression | 0.750 | 0.799 | 0.706 | 0.571 | 0.632 |
-| Random Forest | 0.755 | 0.785 | 0.529 | 0.900 | 0.667 |
-| **Gradient-Boosted Trees (final)** | **0.781** | **0.824** | **0.824** | 0.737 | **0.778** |
+Each prediction uses a customer's activity up to **3 days before the outcome**. Models are listed from the lowest to the highest cross-validated accuracy.
 
-- **Final model:** Gradient-Boosted Trees. It caught 14 of 17 churners in the test set.
-- **Strongest signal:** how long a customer has been active (`active_days`).
-- **Caution:** the test set has only 34 customers, so the scores are noisy. See section 13 of the ML notebook for the limitations.
+| Model | CV accuracy | CV AUC | Test accuracy | Recall (churn) | Precision (churn) | Test AUC-ROC |
+| --- | --- | --- | --- | --- | --- | --- |
+| Naive Bayes | 0.881 | 0.924 | 0.818 | 0.765 | 0.765 | 0.867 |
+| Random Forest | 0.898 | 0.949 | 0.886 | 0.706 | 1.000 | 0.869 |
+| **Logistic Regression (final)** | 0.905 | **0.957** | **0.886** | **0.824** | 0.875 | 0.948 |
+| Linear SVM | **0.921** | **0.957** | **0.886** | **0.824** | 0.875 | **0.950** |
+
+- **Final model:** Logistic Regression. It got 39 of 44 test customers right and caught 14 of 17 churners. It matches the Linear SVM on the test set and also gives a churn probability, which the risk bands need.
+- **Strongest signal:** customers going quiet (days since their last login, order and contact).
+- **Leakage control:** `auto_renew` (a copy of the label) and raw day counts (a 95.5% giveaway caused by 30-day billing cycles) are excluded. See section 4 of the ML notebook.
+- **Lead time:** with 7 days' notice, accuracy falls to about 83%; with no notice it rises to about 92% (section 11).
+- **Model choice:** the four models were picked by cross-validation from Spark's classifiers. See [docs/ml_model_screening.md](docs/ml_model_screening.md).
+- **Caution:** the test set has only 44 customers, so each one is worth about 2.3 points of accuracy. See section 13 for the limitations.
 
 ## Folder structure
 
@@ -74,10 +80,13 @@ Data-Engineering-Team-Project/
 │   ├── etl/                     # extract.py, transform.py, validate.py, load.py
 │   ├── ml/                      # features.py – ML feature engineering
 │   └── utils/                   # logger.py – shared logging
+├── app/                         # Streamlit demo app: streamlit run app/streamlit_app.py
 ├── tests/                       # pytest tests for the ETL and ML code
 ├── docs/
-│   └── diagrams/                # project diagrams (draw.io)
+│   ├── diagrams/                # project diagrams (draw.io)
+│   └── ml_model_screening.md    # how the four ML models were chosen
 ├── output/
+│   ├── app/                     # predictions exported for the demo app
 │   ├── cleaned/                 # churn_dataset.parquet – the ETL result
 │   ├── html/                    # notebooks exported to HTML for submission
 │   ├── plots/                   # charts saved by the notebooks
@@ -136,7 +145,7 @@ Run the notebooks **in this order**, using the `venv` kernel. In VS Code, click 
 | Order | Notebook | Produces |
 | --- | --- | --- |
 | 1 | `notebooks/ETL_pipeline.ipynb` | `output/cleaned/churn_dataset.parquet` |
-| 2 | `notebooks/ML_churn_model.ipynb` | Plots, saved model and predictions in `output/` (about 5–6 minutes) |
+| 2 | `notebooks/ML_churn_model.ipynb` | Plots, saved model and predictions in `output/` (about 8–9 minutes) |
 
 In each notebook, use **Kernel → Restart & Run All**.
 
@@ -146,6 +155,20 @@ In each notebook, use **Kernel → Restart & Run All**.
 jupyter nbconvert --to html notebooks/ETL_pipeline.ipynb --output-dir output/html
 jupyter nbconvert --to html notebooks/ML_churn_model.ipynb --output-dir output/html
 ```
+
+## Demo app
+
+A small Streamlit front end for the final model. It reads the predictions exported by the ML notebook, so it needs no Spark.
+
+```bash
+streamlit run app/streamlit_app.py
+```
+
+- **Check a customer:** pick a customer ID to see their churn probability, risk band, suggested action and actual outcome.
+- **Customers at risk:** a list sorted by risk, filterable by risk band, with a CSV download.
+- **About the model:** the sidebar shows the model, lead time and accuracy from the latest notebook run.
+
+See [app/README.md](app/README.md) for details and limitations.
 
 ## Troubleshooting
 
