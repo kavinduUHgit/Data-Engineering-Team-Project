@@ -1,0 +1,7 @@
+{
+  "model": "Logistic Regression",
+  "lead_days": 3,
+  "cv_auc": 0.957,
+  "cv_accuracy": 0.905,
+  "test_accuracy": 0.886
+}

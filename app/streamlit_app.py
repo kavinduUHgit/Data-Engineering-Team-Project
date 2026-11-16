@@ -3,11 +3,13 @@
 Run from the repo root:
     streamlit run app/streamlit_app.py
 
-The app reads pre-computed churn probabilities from output/app/predictions.csv,
-written by section 15 of notebooks/ML_churn_model.ipynb. It uses pandas only
-(no Spark), so it starts instantly on any laptop.
+The app reads pre-computed churn probabilities from output/app/predictions.csv
+and the model details from output/app/model_info.json, both written by
+section 15 of notebooks/ML_churn_model.ipynb. It uses pandas only (no Spark),
+so it starts instantly on any laptop.
 """
 
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -20,6 +22,7 @@ import streamlit as st
 # This file lives in <repo>/app/, so the repo root is one level up.
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PREDICTIONS_PATH = REPO_ROOT / "output" / "app" / "predictions.csv"
+MODEL_INFO_PATH = REPO_ROOT / "output" / "app" / "model_info.json"
 
 # Same risk bands as section 12.2 of the ML notebook.
 HIGH_THRESHOLD = 0.70
@@ -27,16 +30,18 @@ MEDIUM_THRESHOLD = 0.40
 DECISION_THRESHOLD = 0.50  # the model predicts "churn" at or above this
 
 ACTIONS = {
-    "High": "Offer a retention discount and call within 7 days.",
+    "High": "Call today with a retention offer, before the subscription ends.",
     "Medium": "Send a personalised check-in email.",
     "Low": "No action – keep monitoring.",
 }
 
 # Customer details shown next to the all-customer average.
 FEATURE_LABELS = {
-    "active_days": "Days active",
-    "logins_per_month": "Logins per month",
-    "num_complaints_per_month": "Complaints per month",
+    "days_since_last_login": "Days since last login",
+    "days_since_last_order": "Days since last order",
+    "sessions_per_month": "Website sessions per month",
+    "complaints_per_month": "Complaints per month",
+    "cycles_completed": "Billing cycles completed",
     "satisfaction_score": "Satisfaction score (0–10)",
 }
 
@@ -68,22 +73,48 @@ def load_predictions(path: Path) -> pd.DataFrame:
     return df
 
 
+@st.cache_data
+def load_model_info(path: Path) -> dict:
+    """Read the final model's name and lead time written by the ML notebook.
+
+    Args:
+        path: Location of model_info.json.
+    Returns:
+        Dict with "model" and "lead_days" (empty if the file is missing).
+    """
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
 # ---------------------------------------------------------------------------
 # Page set-up and data
 # ---------------------------------------------------------------------------
 
 st.set_page_config(page_title="PerfectPetClub Churn Predictor", layout="wide")
 st.title("PerfectPetClub Churn Predictor")
-st.caption(
-    "Churn = the customer switched off auto-renew. "
-    "Scores come from the final Gradient-Boosted Trees model, pre-computed in the ML notebook."
-)
 
 if not PREDICTIONS_PATH.exists():
     st.error("Predictions not found. Run section 15 of notebooks/ML_churn_model.ipynb first.")
     st.stop()
 
 predictions = load_predictions(PREDICTIONS_PATH)
+model_info = load_model_info(MODEL_INFO_PATH)
+st.caption(
+    "Churn = the customer switched off auto-renew. "
+    f"Scores come from the final model ({model_info.get('model', 'see the ML notebook')}), "
+    f"using each customer's activity up to {model_info.get('lead_days', 'a few')} days before the outcome. "
+    "They are pre-computed in the ML notebook."
+)
+
+# Model details from the ML notebook, so the app always matches the latest run.
+with st.sidebar:
+    st.subheader("About the model")
+    st.metric("Model", model_info.get("model", "–"))
+    st.metric("Lead time", f"{model_info.get('lead_days', '–')} days")
+    if "cv_accuracy" in model_info:
+        st.metric("Cross-validated accuracy", f"{model_info['cv_accuracy']:.1%}")
+    if "test_accuracy" in model_info:
+        st.metric("Test-set accuracy", f"{model_info['test_accuracy']:.1%}")
+    st.caption("Accuracy is measured in the ML notebook. Only test-set customers were unseen by the model.")
 tab_customer, tab_at_risk = st.tabs(["Check a customer", "Customers at risk"])
 
 # ---------------------------------------------------------------------------
@@ -112,7 +143,7 @@ with tab_customer:
         st.info("This customer was used to train the model, so this prediction is optimistic.")
 
     st.subheader("Customer details")
-    st.caption(f"Plan: {customer['subscription_type_name']} · Main device: {customer['main_device']}")
+    st.caption(f"Plan: {customer['subscription_type_name']}")
     details = pd.DataFrame({
         "Feature": list(FEATURE_LABELS.values()),
         "This customer": [customer[col] for col in FEATURE_LABELS],
