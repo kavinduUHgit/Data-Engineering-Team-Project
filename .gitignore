@@ -56,3 +56,5 @@ data/raw/*
 # SQLite temp files: created while a database is open.
 # ------------------------------------------------------------------
 *.db-journal
+
+*.crc
