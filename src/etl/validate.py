@@ -1,15 +1,11 @@
-"""Validate step — data quality checks on the final per-customer DataFrame.
+"""Data quality checks for the final per-customer DataFrame.
 
-Each check raises a ``ValueError`` if the assertion fails, so the pipeline
-stops immediately rather than silently writing bad data.  Checks are logged
-at INFO level so the pipeline log shows what passed.
+Each check raises a ValueError if something looks wrong so the pipeline
+stops rather than silently writing bad data. I run these twice - once
+before saving to Parquet and once after loading it back to make sure
+the round-trip didn't change anything.
 
-Quality checks run twice (T12 requirement):
-- Once on the raw joined data, before writing.
-- Once on the data read back from Parquet, to confirm round-trip integrity.
-
-Typical usage
--------------
+Usage:
     from src.etl.validate import run_all_checks
     run_all_checks(df)
 """
@@ -169,9 +165,7 @@ _OBS_VS_TOTAL_COLUMNS = [
 ]
 
 
-# ---------------------------------------------------------------------------
-# Individual checks
-# ---------------------------------------------------------------------------
+# --- individual checks ---
 
 def check_no_duplicate_customer_ids(df: pd.DataFrame) -> None:
     """Assert every customer_id appears exactly once.
@@ -364,23 +358,10 @@ def check_prediction_point_features(df: pd.DataFrame) -> None:
     logger.info("PASS check_prediction_point_features")
 
 
-# ---------------------------------------------------------------------------
-# Master runner
-# ---------------------------------------------------------------------------
+# --- master runner ---
 
 def run_all_checks(df: pd.DataFrame) -> None:
-    """Run every quality check in sequence; stop on the first failure.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Final per-customer DataFrame (before or after Parquet round-trip).
-
-    Raises
-    ------
-    ValueError
-        On the first failed check.
-    """
+    """Run every quality check in order and stop on the first failure."""
     logger.info("--- Running data quality checks (%d rows × %d cols) ---",
                 len(df), df.shape[1])
     check_no_duplicate_customer_ids(df)

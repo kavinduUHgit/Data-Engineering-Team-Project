@@ -1,43 +1,26 @@
-"""Transform step — clean, rename, cast and join all raw DataFrames.
+"""Cleaning and joining all the raw DataFrames into one per-customer dataset.
 
-Design principles
------------------
-- Each cleaning rule is a small, named function so it can be unit-tested
-  independently with tiny inline DataFrames (no file I/O needed in tests).
-- The functions are chained in ``build_customer_dataset()``, which is the
-  only function the notebook needs to call.
-- PII columns are dropped as early as possible (GDPR).
-- All monetary values are stored in pounds (GBP), never pence.
-- Dates are stored as pandas datetime64[ns], not raw strings.
-- User-agent strings are parsed to a simple ``device_type`` category so the
-  raw, potentially identifying string is not kept.
+Each source has its own clean_* function so I can test them independently
+using small inline DataFrames (no need to load the actual files in tests).
+Everything is chained together in build_customer_dataset().
 
-T09 cleaning rules implemented
--------------------------------
-1.  CRM — rename ``recieved_datatime`` → ``received_datetime`` (fix typo).
-2.  CRM — strip Python-list notation from ``platform`` (``"['e-mail']"``
-    → ``"e-mail"``).
-3.  CRM — cast ``received_datetime`` to datetime64 (mixed-format safe).
-4.  Server log — parse ``user_agent`` to ``device_type`` (Mobile / Desktop /
-    Tablet / Bot / Other).
-5.  Server log — map ``login`` email → ``customer_id``; drop ``login`` (PII).
-6.  Server log — drop ``ip`` (PII).
-7.  Server log — cast ``datetime`` to datetime64.
-8.  Survey — map ``email`` → ``customer_id``; drop ``email`` (PII).
-9.  Customer table — drop PII: name, email, password_hash, address_line_1,
-    address_line_2, postcode.
-10. Payment table — convert ``amount`` pence → pounds (``amount_gbp``);
-    drop original ``amount``.
-11. Product table — convert ``price`` pence → pounds (``price_gbp``);
-    drop original ``price``.
-12. Sale table — cast ``order_date``, ``expected_date``, ``delivered_date``
-    to datetime64 (NaT for missing values).
-13. Subscription table — cast ``start_date``, ``end_date`` to datetime64.
-14. Missing-value strategy — numeric feature columns filled with 0 for
-    customers who have no CRM / review / session records (left-join NaNs).
-15. Leakage control — prediction-point features (``prediction_date``,
-    ``obs_*``, ``days_since_last_*``) use only events from before each
-    customer's prediction date, ``PREDICTION_LEAD_DAYS`` before the outcome.
+T09 rules I implemented:
+  1.  CRM - rename recieved_datatime -> received_datetime (typo in source)
+  2.  CRM - strip the Python list brackets from platform e.g. "['e-mail']" -> "e-mail"
+  3.  CRM - cast received_datetime to datetime64 (handles mixed date formats)
+  4.  Server log - classify user_agent string into device_type (Mobile/Desktop/Tablet/Bot)
+  5.  Server log - map login email -> customer_id using the customer table
+  6.  Server log - drop ip column (GDPR/PII)
+  7.  Server log - cast datetime to datetime64
+  8.  Survey - map email -> customer_id; drop email (PII)
+  9.  Customer - drop PII columns: name, email, password_hash, address_line_1/2, postcode
+  10. Payment - convert amount from pence to pounds (divide by 100)
+  11. Product - convert price from pence to pounds
+  12. Sale - cast order_date, expected_date, delivered_date to datetime64
+  13. Subscription - cast start_date, end_date to datetime64
+  14. Fill nulls with 0 for customers with no CRM/review/session activity (left join)
+  15. Leakage control - only count events that happened before each customer's
+      prediction date so we don't accidentally use future information
 """
 
 import re
@@ -49,57 +32,19 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
+# --- helpers ---
 
 def _strip_platform_list(val: str) -> str:
-    """Strip Python-list notation from a platform string.
+    """Remove the list brackets the CRM data puts around platform values.
 
-    Examples
-    --------
-    >>> _strip_platform_list("['e-mail']")
-    'e-mail'
-    >>> _strip_platform_list("['live-chat']")
-    'live-chat'
-    >>> _strip_platform_list("telephone")   # already clean
-    'telephone'
+    e.g. "['e-mail']" -> "e-mail", "telephone" stays as-is.
     """
     cleaned = re.sub(r"^\[\'(.+)\'\]$", r"\1", str(val).strip())
     return cleaned
 
 
 def _parse_device_type(user_agent: str) -> str:
-    """Categorise a raw HTTP user-agent string into a broad device type.
-
-    Categories
-    ----------
-    Mobile   — smartphones (Android, iPhone, Windows Phone, BlackBerry).
-    Tablet   — tablets (iPad, Android tablet).
-    Bot      — crawlers, bots and automated agents.
-    Desktop  — everything else with a browser UA.
-    Other    — blank or completely unrecognised strings.
-
-    Parameters
-    ----------
-    user_agent : str
-        Raw user-agent string from the server log.
-
-    Returns
-    -------
-    str
-        One of: ``"Mobile"``, ``"Tablet"``, ``"Bot"``, ``"Desktop"``,
-        ``"Other"``.
-
-    Examples
-    --------
-    >>> _parse_device_type("Mozilla/5.0 (Mobile; Android ...)")
-    'Mobile'
-    >>> _parse_device_type("Mozilla/5.0 (Desktop/Laptop; Windows ...)")
-    'Desktop'
-    >>> _parse_device_type("Googlebot/2.1")
-    'Bot'
-    """
+    """Classify a user-agent string into Mobile, Tablet, Bot, Desktop or Other."""
     if not user_agent or pd.isna(user_agent):
         return "Other"
     ua = str(user_agent).lower()
@@ -123,30 +68,14 @@ def _parse_device_type(user_agent: str) -> str:
     return "Other"
 
 
-# ---------------------------------------------------------------------------
-# 1. CRM cleaning
-# ---------------------------------------------------------------------------
+# --- CRM ---
 
 def clean_crm(df: pd.DataFrame) -> pd.DataFrame:
-    """Clean the raw CRM interaction DataFrame.
+    """Apply T09 cleaning rules to the raw CRM DataFrame.
 
-    T09 rules
-    ---------
-    - Rename ``recieved_datatime`` → ``received_datetime`` (fix both typos).
-    - Cast ``received_datetime`` to datetime64 (mixed-format safe via
-      ``errors='coerce'``).
-    - Strip Python-list notation from ``platform`` (e.g. ``"['e-mail']"``
-      → ``"e-mail"``).
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Raw CRM DataFrame from ``extract.extract_crm()``.
-
-    Returns
-    -------
-    pd.DataFrame
-        Cleaned CRM DataFrame.
+    - Renames recieved_datatime -> received_datetime (typo in source data)
+    - Casts received_datetime to datetime64 (handles mixed date formats)
+    - Strips list brackets from platform column e.g. "['e-mail']" -> "e-mail"
     """
     df = df.copy()
 
@@ -168,34 +97,18 @@ def clean_crm(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-# ---------------------------------------------------------------------------
-# 2. Server log cleaning
-# ---------------------------------------------------------------------------
+# --- Server log ---
 
 def clean_server_log(
     df: pd.DataFrame,
     customer_df: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Clean the server log and resolve email login to customer_id.
+    """Apply T09 cleaning rules to the server log.
 
-    T09 rules
-    ---------
-    - Parse ``user_agent`` → ``device_type`` (Mobile/Tablet/Bot/Desktop/Other).
-    - Map ``login`` (email) → ``customer_id`` via the customer table.
-    - Drop PII: ``ip``, ``login``.
-    - Cast ``datetime`` to datetime64.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Raw server log DataFrame from ``extract.extract_server_log()``.
-    customer_df : pd.DataFrame
-        Raw customer table (must have ``id`` and ``email`` columns).
-
-    Returns
-    -------
-    pd.DataFrame
-        Cleaned server log with PII removed and device_type added.
+    - Parses user_agent -> device_type (Mobile/Tablet/Bot/Desktop/Other)
+    - Maps login email -> customer_id using the customer table
+    - Drops PII: ip, login
+    - Casts datetime to datetime64
     """
     df = df.copy()
 
@@ -225,32 +138,16 @@ def clean_server_log(
     return df
 
 
-# ---------------------------------------------------------------------------
-# 3. Survey cleaning
-# ---------------------------------------------------------------------------
+# --- Survey ---
 
 def clean_survey(
     df: pd.DataFrame,
     customer_df: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Clean the survey DataFrame and resolve email to customer_id.
+    """Apply T09 cleaning rules to the survey data.
 
-    T09 rules
-    ---------
-    - Map ``email`` → ``customer_id`` via the customer table.
-    - Drop PII: ``email``.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Raw survey DataFrame from ``extract.extract_survey()``.
-    customer_df : pd.DataFrame
-        Raw customer table (must have ``id`` and ``email`` columns).
-
-    Returns
-    -------
-    pd.DataFrame
-        Cleaned survey DataFrame with PII removed.
+    - Maps email -> customer_id using the customer table
+    - Drops the email column (PII)
     """
     df = df.copy()
 
@@ -271,27 +168,13 @@ def clean_survey(
     return df
 
 
-# ---------------------------------------------------------------------------
-# 4. Database table cleaning
-# ---------------------------------------------------------------------------
+# --- DB table cleaners ---
 
 def clean_customer(df: pd.DataFrame) -> pd.DataFrame:
-    """Remove PII columns from the customer table (T09 rule 9).
+    """Drop PII columns from the customer table (T09 rule 9, GDPR).
 
-    Dropped columns (GDPR)
-    ----------------------
-    name, email, password_hash, address_line_1, address_line_2, postcode.
-    ``county`` is kept (broad geography, low re-identification risk).
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Raw customer table.
-
-    Returns
-    -------
-    pd.DataFrame
-        Customer table with PII removed.
+    Keeps county (broad geography, low re-id risk) but removes name,
+    email, password_hash, address_line_1, address_line_2, postcode.
     """
     df = df.copy()
     pii_cols = [
@@ -306,16 +189,7 @@ def clean_customer(df: pd.DataFrame) -> pd.DataFrame:
 def clean_payment(df: pd.DataFrame) -> pd.DataFrame:
     """Convert payment amount from pence to pounds (T09 rule 10).
 
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Raw payment table (``amount`` column in pence as int64).
-
-    Returns
-    -------
-    pd.DataFrame
-        Payment table with ``amount_gbp`` (float64, pounds) and ``amount``
-        (pence) dropped.
+    Adds amount_gbp column and drops the original pence amount.
     """
     df = df.copy()
     df["amount_gbp"] = (df["amount"] / 100.0).round(2)
@@ -327,16 +201,7 @@ def clean_payment(df: pd.DataFrame) -> pd.DataFrame:
 def clean_product(df: pd.DataFrame) -> pd.DataFrame:
     """Convert product price from pence to pounds (T09 rule 11).
 
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Raw product table (``price`` column in pence as int64).
-
-    Returns
-    -------
-    pd.DataFrame
-        Product table with ``price_gbp`` (float64, pounds) and ``price``
-        (pence) dropped.
+    Adds price_gbp column and drops the original pence price.
     """
     df = df.copy()
     df["price_gbp"] = (df["price"] / 100.0).round(2)
@@ -346,20 +211,9 @@ def clean_product(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def clean_sale(df: pd.DataFrame) -> pd.DataFrame:
-    """Cast date columns in the sale table to datetime64 (T09 rule 12).
+    """Cast the three date columns in the sale table to datetime64 (T09 rule 12).
 
-    ``expected_date`` and ``delivered_date`` may be NULL for subscription
-    orders; NaT is used so comparisons remain valid.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Raw sale table.
-
-    Returns
-    -------
-    pd.DataFrame
-        Sale table with datetime columns properly typed.
+    expected_date and delivered_date can be NULL (NaT) for subscription orders.
     """
     df = df.copy()
     for col in ["order_date", "expected_date", "delivered_date"]:
@@ -369,18 +223,7 @@ def clean_sale(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def clean_subscription(df: pd.DataFrame) -> pd.DataFrame:
-    """Cast date columns in the subscription table to datetime64 (T09 rule 13).
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Raw subscription table.
-
-    Returns
-    -------
-    pd.DataFrame
-        Subscription table with datetime columns properly typed.
-    """
+    """Cast start_date and end_date to datetime64 (T09 rule 13)."""
     df = df.copy()
     for col in ["start_date", "end_date"]:
         df[col] = pd.to_datetime(df[col], errors="coerce")
@@ -388,9 +231,7 @@ def clean_subscription(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-# ---------------------------------------------------------------------------
-# 5. Join — build the per-customer dataset
-# ---------------------------------------------------------------------------
+# --- Join: build the per-customer dataset ---
 
 # Numeric feature columns that should be 0 when a customer has no records
 # (left-join NaNs filled with 0 — T09 rule 14)
@@ -713,9 +554,7 @@ def build_customer_dataset(
     log_clean = clean_server_log(server_log, db["customer"])
     survey_clean = clean_survey(survey, db["customer"])
 
-    # ------------------------------------------------------------------ #
-    # T10 — sales, subscription, reviews + churn label                    #
-    # ------------------------------------------------------------------ #
+    # T10 — sales, subscription, reviews + churn label
 
     # -- Subscription info (1 row per customer) --
     sub = sub.merge(
@@ -787,9 +626,7 @@ def build_customer_dataset(
     review_agg["avg_star_rating"] = review_agg["avg_star_rating"].round(2)
     logger.info("Aggregated T10 reviews per customer (%d rows)", len(review_agg))
 
-    # ------------------------------------------------------------------ #
-    # T11 — CRM contacts, server-log logins, survey answers               #
-    # ------------------------------------------------------------------ #
+    # T11 — CRM contacts, server-log logins, survey answers
 
     # CRM: total interactions, complaints, and breakdown by platform/channel
     crm_agg = (
@@ -828,9 +665,7 @@ def build_customer_dataset(
     log_agg = log_agg.drop(columns=["active_months"])
     logger.info("Aggregated T11 server log sessions per customer (%d rows)", len(log_agg))
 
-    # ------------------------------------------------------------------ #
-    # Build final per-customer base table and join everything             #
-    # ------------------------------------------------------------------ #
+    # Build final per-customer base table and join everything
 
     base = cust.rename(columns={"id": "customer_id"})
 

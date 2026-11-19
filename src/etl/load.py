@@ -1,13 +1,7 @@
-"""Load step — write the final cleaned dataset to Parquet and read it back.
+"""Save and load the final cleaned dataset as a Parquet file.
 
-The Parquet format is column-oriented and compressed, so it is much smaller
-than a CSV and faster to load in later analysis notebooks.
-
-Typical usage
--------------
-    from src.etl.load import save_parquet, load_parquet
-    save_parquet(df)
-    df_check = load_parquet()
+Parquet is used instead of CSV because it's faster to read back and
+preserves column types (dates, ints etc.) without any extra casting.
 """
 
 from pathlib import Path
@@ -20,46 +14,26 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
-def save_parquet(
-    df: pd.DataFrame,
-    path=FINAL_DATASET_PATH,
-) -> None:
-    """Write the per-customer DataFrame to a Parquet file.
+def save_parquet(df: pd.DataFrame, path=FINAL_DATASET_PATH) -> None:
+    """Write the per-customer DataFrame to Parquet.
 
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Final per-customer dataset (output of transform.build_customer_dataset).
-    path : Path or str
-        Destination file path.  Defaults to ``output/cleaned/churn_dataset.parquet``.
+    Creates the output directory if it doesn't exist yet.
+    Default path is output/cleaned/churn_dataset.parquet.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(path, index=False, engine="pyarrow")
-    logger.info("Saved %d rows × %d cols to %s", len(df), df.shape[1], path)
+    logger.info("Saved %d rows x %d cols -> %s", len(df), df.shape[1], path)
 
 
 def load_parquet(path=FINAL_DATASET_PATH) -> pd.DataFrame:
-    """Read the saved Parquet file back into a DataFrame.
+    """Read the Parquet file back and return as a DataFrame.
 
-    Parameters
-    ----------
-    path : Path or str
-        Source file path.  Defaults to ``output/cleaned/churn_dataset.parquet``.
-
-    Returns
-    -------
-    pd.DataFrame
-        The cleaned per-customer dataset.
-
-    Raises
-    ------
-    FileNotFoundError
-        If the Parquet file does not exist yet.
+    Raises FileNotFoundError if the file hasn't been created yet.
     """
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"Parquet file not found: {path}")
     df = pd.read_parquet(path, engine="pyarrow")
-    logger.info("Loaded %d rows × %d cols from %s", len(df), df.shape[1], path)
+    logger.info("Loaded %d rows x %d cols from %s", len(df), df.shape[1], path)
     return df

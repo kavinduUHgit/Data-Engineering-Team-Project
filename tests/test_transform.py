@@ -1,37 +1,20 @@
-"""Tests for the transform module — T09 cleaning rules.
+"""Unit tests for the transform module (T09 cleaning rules).
 
-Every test uses a small inline DataFrame (no file I/O) so they run fast
-and are self-contained.  One test class per cleaning function.
+Each test builds a tiny inline DataFrame so there's no dependency on the
+actual data files. Tests are grouped by function.
 
-T09 rules tested
-----------------
-1.  clean_crm  — rename recieved_datatime → received_datetime
-2.  clean_crm  — strip list notation from platform
-3.  clean_crm  — cast received_datetime to datetime64 (mixed formats)
-4.  clean_crm  — unparseable dates become NaT (not an error)
-5.  clean_server_log — parse user_agent → device_type
-6.  clean_server_log — resolve login email → customer_id
-7.  clean_server_log — drop PII columns ip and login
-8.  clean_server_log — cast datetime to datetime64
-9.  clean_server_log — unmatched emails produce NaN customer_id
-10. clean_survey — resolve email → customer_id
-11. clean_survey — drop PII column email
-12. clean_survey — unmatched emails produce NaN customer_id
-13. clean_customer — drop PII columns (name, email, password_hash,
-                     address_line_1, address_line_2, postcode)
-14. clean_customer — county column is kept
-15. clean_payment  — pence → pounds (÷ 100)
-16. clean_payment  — original amount column dropped; amount_gbp present
-17. clean_payment  — 299 pence → 2.99 pounds, 1199 → 11.99, 799 → 7.99
-18. clean_product  — pence → pounds (÷ 100)
-19. clean_product  — original price column dropped; price_gbp present
-20. clean_sale     — date strings cast to datetime64
-21. clean_sale     — NaN date strings become NaT (not an error)
-22. clean_subscription — date strings cast to datetime64
-23. _parse_device_type — Mobile, Tablet, Bot, Desktop, Other categories
-24. _strip_platform_list — strips ['x'] notation; leaves plain strings alone
-25. build_prediction_point_features — only events before the prediction date
-    are counted (leakage control, rule 15)
+What's covered:
+  clean_crm              - typo rename, platform brackets, datetime parsing
+  clean_server_log       - device_type, email->id mapping, PII removal, datetime
+  clean_survey           - email->id mapping, PII removal
+  clean_customer         - PII removal, county kept
+  clean_payment          - pence to pounds conversion
+  clean_product          - pence to pounds conversion
+  clean_sale             - date casting (including NaT for nulls)
+  clean_subscription     - date casting
+  _parse_device_type     - Mobile/Tablet/Bot/Desktop/Other
+  _strip_platform_list   - removes the ['x'] wrapper
+  build_prediction_point_features - leakage check (only pre-prediction events)
 """
 
 import pandas as pd
